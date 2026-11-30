@@ -1,0 +1,691 @@
+{
+  "id": "shopifyOrderSync",
+  "name": "01 Shopify orders/paid (HMAC + PostgreSQL + 200 immediat + DLQ)",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-order-paid",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "n01-webhook",
+      "name": "Webhook Shopify Orders Paid",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "5b0c9a52-6f0e-4a55-9d63-0c3a1f7be001"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Keeps only what the signature check needs. Nothing from the parsed body is trusted here:\n// the body is read again later, from the exact bytes the HMAC has validated.\nconst item = $input.first();\nconst headers = item.json.headers ?? {};\nconst header = (name) => (typeof headers[name] === 'string' ? headers[name].trim() : '');\n\nconst contentType = header('content-type').split(';')[0].trim().toLowerCase();\nconst receivedHmac = header('x-shopify-hmac-sha256');\nconst rawBody = item.binary?.data;\n\n// A multipart upload named \"data\" would otherwise take the place of the raw body: it always has\n// a storage id and a non-JSON request content type. Raw bytes are inline base64, never empty.\nconst hasRawBody =\n  typeof rawBody?.data === 'string' && rawBody.data.length > 0 && !rawBody.id;\nconst signed =\n  contentType === 'application/json' &&\n  /^[A-Za-z0-9+/]{43}=$/.test(receivedHmac) &&\n  hasRawBody;\n\nconst kept = {};\nfor (const name of [\n  'x-shopify-event-id',\n  'x-shopify-webhook-id',\n  'x-shopify-topic',\n  'x-shopify-shop-domain',\n]) {\n  kept[name] = header(name);\n}\n\nreturn [\n  signed\n    ? { json: { signed, receivedHmac, headers: kept }, binary: { data: rawBody } }\n    : { json: { signed } },\n];"
+      },
+      "id": "n02-envelope",
+      "name": "Controler Enveloppe Signee",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n03-if-envelope-c1",
+              "leftValue": "={{ $json.signed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n03-if-envelope",
+      "name": "Enveloppe Signee ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "type": "SHA256",
+        "dataPropertyName": "computedHmac",
+        "encoding": "base64"
+      },
+      "id": "n04-hmac",
+      "name": "HMAC SHA-256 Octets Bruts",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "proofShopifyHmac",
+          "name": "Shopify HMAC Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const SUPPORTED_TOPICS = ['orders/paid'];\n// Only currencies with two minor digits: 1 JPY or 1 TND is not 100 minor units.\nconst SUPPORTED_CURRENCIES = ['EUR', 'USD', 'GBP', 'CHF', 'CAD'];\n\n// Every character is compared, so the duration does not depend on where a difference is.\nfunction sameSignature(expected, received) {\n  if (typeof expected !== 'string' || typeof received !== 'string') return false;\n  if (expected.length === 0 || expected.length !== received.length) return false;\n  let difference = 0;\n  for (let i = 0; i < expected.length; i += 1) {\n    difference |= expected.charCodeAt(i) ^ received.charCodeAt(i);\n  }\n  return difference === 0;\n}\n\n// JSON.parse rounds integers above 2^53: such an id needs the exact string of the GraphQL id.\nfunction readOrderId(payload) {\n  const gid = /^gid:\\/\\/shopify\\/Order\\/([1-9]\\d{0,19})$/.exec(payload.admin_graphql_api_id ?? '');\n  const exactId = gid ? gid[1] : '';\n  const { id } = payload;\n\n  if (typeof id === 'string' && /^[1-9]\\d{0,19}$/.test(id)) {\n    return exactId && exactId !== id ? '' : id;\n  }\n  if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) return '';\n  if (Number.isSafeInteger(id)) {\n    return exactId && exactId !== String(id) ? '' : String(id);\n  }\n  return exactId && Number(exactId) === id ? exactId : '';\n}\n\n// \"249.00\" -> 24900, on digits only: no decimal float ever touches an amount.\nfunction readAmountCents(totalPrice) {\n  const match =\n    typeof totalPrice === 'string' ? /^(\\d{1,12})(?:\\.(\\d{1,2}))?$/.exec(totalPrice) : null;\n  if (!match) return null;\n  return Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));\n}\n\nfunction normalize(headers, payload) {\n  const reject = (reason) => ({ ok: false, reason });\n\n  const webhookId = headers['x-shopify-webhook-id'];\n  const eventId = headers['x-shopify-event-id'] || webhookId;\n  if (!eventId || eventId.length > 200 || webhookId.length > 200) return reject('INVALID_EVENT_ID');\n\n  const topic = headers['x-shopify-topic'];\n  if (!SUPPORTED_TOPICS.includes(topic)) return reject('UNSUPPORTED_TOPIC');\n\n  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {\n    return reject('INVALID_PAYLOAD');\n  }\n\n  const externalOrderId = readOrderId(payload);\n  if (!externalOrderId) return reject('INVALID_ORDER_ID');\n\n  const amountCents = readAmountCents(payload.total_price);\n  if (amountCents === null) return reject('INVALID_TOTAL_PRICE');\n\n  if (!SUPPORTED_CURRENCIES.includes(payload.currency)) return reject('UNSUPPORTED_CURRENCY');\n\n  return {\n    ok: true,\n    event: {\n      eventId,\n      webhookId: webhookId || null,\n      topic,\n      shopDomain: headers['x-shopify-shop-domain'] || null,\n      externalOrderId,\n      amountCents,\n      currency: payload.currency,\n    },\n  };\n}\n\nconst envelope = $('Controler Enveloppe Signee').first();\nconst { receivedHmac, headers } = envelope.json;\n\nif (!sameSignature($input.first().json.computedHmac, receivedHmac)) {\n  return [{ json: { hmacValid: false, payloadValid: false, reason: 'INVALID_HMAC_SIGNATURE' } }];\n}\n\nlet payload;\ntry {\n  const bytes = Buffer.from(envelope.binary.data.data, 'base64');\n  payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));\n} catch (error) {\n  return [{ json: { hmacValid: true, payloadValid: false, reason: 'INVALID_JSON' } }];\n}\n\nconst result = normalize(headers, payload);\nreturn [\n  {\n    json: result.ok\n      ? { hmacValid: true, payloadValid: true, event: result.event }\n      : { hmacValid: true, payloadValid: false, reason: result.reason },\n  },\n];"
+      },
+      "id": "n05-normalize",
+      "name": "Comparer HMAC et Normaliser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n06-if-hmac-c1",
+              "leftValue": "={{ $json.hmacValid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n06-if-hmac",
+      "name": "HMAC Valide ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ ({ error: 'INVALID_HMAC_SIGNATURE' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "n07-resp-401",
+      "name": "Repondre 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1100,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n08-if-payload-c1",
+              "leftValue": "={{ $json.payloadValid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n08-if-payload",
+      "name": "Payload Valide ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ ({ error: $json.reason }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "n09-resp-400",
+      "name": "Repondre 400",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1540,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH event AS (\n  INSERT INTO webhook_events (event_id, webhook_id, topic, shop_domain, external_order_id)\n  VALUES ($1::text, $2::text, $3::text, $4::text, $5::text)\n  ON CONFLICT (event_id) DO NOTHING\n  RETURNING event_id, topic, external_order_id\n), delivery AS (\n  INSERT INTO webhook_deliveries\n    (first_event_id, topic, external_order_id, amount_cents, currency, status, lease_token, lease_expires_at)\n  SELECT event_id, topic, external_order_id, $6::bigint, $7::text,\n         'processing', gen_random_uuid(), NOW() + interval '2 minutes'\n  FROM event\n  ON CONFLICT (topic, external_order_id) DO NOTHING\n  RETURNING id, lease_token, idempotency_key, external_order_id, amount_cents, currency\n)\nSELECT\n  CASE\n    WHEN d.id IS NOT NULL THEN 'ACCEPTED'\n    WHEN e.event_id IS NOT NULL THEN 'DUPLICATE_ORDER'\n    ELSE 'DUPLICATE_EVENT'\n  END AS outcome,\n  d.id AS delivery_id, d.lease_token, d.idempotency_key, d.external_order_id, d.amount_cents, d.currency\nFROM (SELECT 1) AS one\nLEFT JOIN event AS e ON TRUE\nLEFT JOIN delivery AS d ON TRUE;",
+        "options": {
+          "queryReplacement": "={{ [$json.event.eventId, $json.event.webhookId, $json.event.topic, $json.event.shopDomain, $json.event.externalOrderId, $json.event.amountCents, $json.event.currency] }}"
+        }
+      },
+      "id": "n10-persist",
+      "name": "Persister Evenement et Livraison",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        60
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ ({ status: $json.outcome }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "n11-resp-200",
+      "name": "Repondre 200 Immediat",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1760,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n12-if-new-c1",
+              "leftValue": "={{ $json.outcome === 'ACCEPTED' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n12-if-new",
+      "name": "Nouvelle Livraison ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-erp:4101/erp/orders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $('Persister Evenement et Livraison').first().json.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ orderId: $('Persister Evenement et Livraison').first().json.external_order_id, amountCents: Number($('Persister Evenement et Livraison').first().json.amount_cents), currency: $('Persister Evenement et Livraison').first().json.currency }) }}",
+        "options": {
+          "timeout": 5000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "n13-deliver",
+      "name": "Livrer vers API Cible",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const MAX_HTTP_ATTEMPTS = 3;\n\nconst response = $input.first().json;\nconst delivery = $('Persister Evenement et Livraison').first().json;\nconst attempt = $runIndex + 1;\n\n// No status code means that no HTTP answer was received (timeout, reset, DNS...).\nconst status = Number.isInteger(response.statusCode) ? response.statusCode : 0;\nconst delivered = status === 200 || status === 201;\n// 400, 409 and 422 never succeed on a second try: they are not retried.\nconst transient = status === 0 || status === 429 || status >= 500;\n\nconst cause = response.error ?? {};\nconst detail = typeof cause === 'string' ? cause : String(cause.code ?? cause.message ?? 'UNKNOWN');\n\nreturn [\n  {\n    json: {\n      deliveryId: delivery.delivery_id,\n      leaseToken: delivery.lease_token,\n      delivered,\n      retry: !delivered && transient && attempt < MAX_HTTP_ATTEMPTS,\n      retryable: transient,\n      attempt,\n      status,\n      error: delivered ? null : (status > 0 ? 'HTTP_' + status : 'NETWORK_' + detail).slice(0, 300),\n      erpRecordId: response.body?.record?.erpRecordId ?? null,\n      backoffSeconds: 2 ** (attempt - 1),\n    },\n  },\n];"
+      },
+      "id": "n14-classify",
+      "name": "Classer Issue Livraison",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n15-if-delivered-c1",
+              "leftValue": "={{ $json.delivered }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n15-if-delivered",
+      "name": "Livree ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "UPDATE webhook_deliveries\nSET status = 'delivered', lease_token = NULL, lease_expires_at = NULL,\n    http_attempts = $3::int, last_http_status = $4::int, last_error = NULL,\n    erp_record_id = $5::text, delivered_at = NOW(), updated_at = NOW()\nWHERE id = $1::bigint AND lease_token = $2::uuid AND status = 'processing'\nRETURNING id AS delivery_id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.deliveryId, $json.leaseToken, $json.attempt, $json.status, $json.erpRecordId] }}"
+        }
+      },
+      "id": "n16-delivered",
+      "name": "Marquer Delivered",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2860,
+        -80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "n17-if-retry-c1",
+              "leftValue": "={{ $json.retry }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "n17-if-retry",
+      "name": "Reessayer ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": "={{ $json.backoffSeconds }}",
+        "unit": "seconds"
+      },
+      "id": "n18-backoff",
+      "name": "Attendre Backoff",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3080,
+        300
+      ],
+      "webhookId": "5b0c9a52-6f0e-4a55-9d63-0c3a1f7be003"
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH released AS (\n  UPDATE webhook_deliveries\n  SET status = 'pending_dlq', lease_token = NULL, lease_expires_at = NULL,\n      http_attempts = $3::int, last_http_status = $4::int, last_error = $5::text, updated_at = NOW()\n  WHERE id = $1::bigint AND lease_token = $2::uuid AND status = 'processing'\n  RETURNING id, idempotency_key, external_order_id, amount_cents, currency\n)\nINSERT INTO webhook_dlq\n  (delivery_id, idempotency_key, external_order_id, amount_cents, currency, retryable, last_http_status, last_error)\nSELECT id, idempotency_key, external_order_id, amount_cents, currency, $6::boolean, $4::int, $5::text\nFROM released\nON CONFLICT (delivery_id) DO NOTHING\nRETURNING id AS dlq_id, delivery_id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.deliveryId, $json.leaseToken, $json.attempt, $json.status, $json.error, $json.retryable] }}"
+        }
+      },
+      "id": "n19-dlq",
+      "name": "Basculer en Pending DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3080,
+        140
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Shopify Orders Paid": {
+      "main": [
+        [
+          {
+            "node": "Controler Enveloppe Signee",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Controler Enveloppe Signee": {
+      "main": [
+        [
+          {
+            "node": "Enveloppe Signee ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enveloppe Signee ?": {
+      "main": [
+        [
+          {
+            "node": "HMAC SHA-256 Octets Bruts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Repondre 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC SHA-256 Octets Bruts": {
+      "main": [
+        [
+          {
+            "node": "Comparer HMAC et Normaliser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Comparer HMAC et Normaliser": {
+      "main": [
+        [
+          {
+            "node": "HMAC Valide ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC Valide ?": {
+      "main": [
+        [
+          {
+            "node": "Payload Valide ?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Repondre 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Valide ?": {
+      "main": [
+        [
+          {
+            "node": "Persister Evenement et Livraison",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Repondre 400",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persister Evenement et Livraison": {
+      "main": [
+        [
+          {
+            "node": "Repondre 200 Immediat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Repondre 200 Immediat": {
+      "main": [
+        [
+          {
+            "node": "Nouvelle Livraison ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nouvelle Livraison ?": {
+      "main": [
+        [
+          {
+            "node": "Livrer vers API Cible",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Livrer vers API Cible": {
+      "main": [
+        [
+          {
+            "node": "Classer Issue Livraison",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classer Issue Livraison": {
+      "main": [
+        [
+          {
+            "node": "Livree ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Livree ?": {
+      "main": [
+        [
+          {
+            "node": "Marquer Delivered",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reessayer ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reessayer ?": {
+      "main": [
+        [
+          {
+            "node": "Attendre Backoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Basculer en Pending DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attendre Backoff": {
+      "main": [
+        [
+          {
+            "node": "Livrer vers API Cible",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "executionTimeout": 110,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}

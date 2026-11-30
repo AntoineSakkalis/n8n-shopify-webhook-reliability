@@ -1,0 +1,452 @@
+{
+  "id": "shopifyDlqReplay",
+  "name": "02 Rejeu DLQ controle (bail atomique + max_attempts)",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "r01-manual",
+      "name": "Declenchement Manuel",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dlq-replay",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "r02-webhook",
+      "name": "Webhook Rejeu Autorise",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "5b0c9a52-6f0e-4a55-9d63-0c3a1f7be002",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "proofReplayToken",
+          "name": "DLQ Replay Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "r03-schedule",
+      "name": "Planification (a activer en production)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        500
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH orphan AS MATERIALIZED (\n  SELECT id\n  FROM webhook_deliveries\n  WHERE status = 'processing' AND lease_expires_at < NOW()\n  ORDER BY lease_expires_at\n  LIMIT 50\n  FOR UPDATE SKIP LOCKED\n), released AS (\n  UPDATE webhook_deliveries AS d\n  SET status = 'pending_dlq', lease_token = NULL, lease_expires_at = NULL,\n      last_error = 'LEASE_EXPIRED', updated_at = NOW()\n  FROM orphan AS o\n  WHERE d.id = o.id\n  RETURNING d.id, d.idempotency_key, d.external_order_id, d.amount_cents, d.currency\n), dead AS (\n  INSERT INTO webhook_dlq\n    (delivery_id, idempotency_key, external_order_id, amount_cents, currency, retryable, last_error)\n  SELECT id, idempotency_key, external_order_id, amount_cents, currency, TRUE, 'LEASE_EXPIRED'\n  FROM released\n  ON CONFLICT (delivery_id) DO NOTHING\n  RETURNING id\n)\nSELECT COUNT(*)::int AS recovered_count FROM dead;",
+        "options": {}
+      },
+      "id": "r04-orphans",
+      "name": "Recuperer Livraisons Orphelines",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH exhausted AS MATERIALIZED (\n  SELECT id\n  FROM webhook_dlq\n  WHERE attempts >= max_attempts\n    AND (status = 'pending' OR (status = 'processing' AND lease_expires_at < NOW()))\n  FOR UPDATE SKIP LOCKED\n), dropped AS (\n  UPDATE webhook_dlq AS q\n  SET status = 'discarded', lease_token = NULL, lease_expires_at = NULL,\n      discarded_at = NOW(), updated_at = NOW()\n  FROM exhausted AS e\n  WHERE q.id = e.id\n  RETURNING q.delivery_id\n), closed AS (\n  UPDATE webhook_deliveries AS d\n  SET status = 'discarded', updated_at = NOW()\n  FROM dropped AS x\n  WHERE d.id = x.delivery_id\n  RETURNING d.id\n)\nSELECT COUNT(*)::int AS discarded_count FROM closed;",
+        "options": {}
+      },
+      "id": "r05-exhausted",
+      "name": "Ecarter Lignes Epuisees",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH candidate AS MATERIALIZED (\n  SELECT id\n  FROM webhook_dlq\n  WHERE retryable\n    AND attempts < max_attempts\n    AND (status = 'pending' OR (status = 'processing' AND lease_expires_at < NOW()))\n  ORDER BY created_at, id\n  LIMIT 10\n  FOR UPDATE SKIP LOCKED\n), claimed AS (\n  UPDATE webhook_dlq AS q\n  SET status = 'processing',\n      lease_token = gen_random_uuid(),\n      lease_expires_at = NOW() + interval '2 minutes',\n      attempts = q.attempts + 1,\n      updated_at = NOW()\n  FROM candidate AS c\n  WHERE q.id = c.id\n  RETURNING q.*\n)\nSELECT id AS dlq_id, lease_token, idempotency_key, external_order_id, amount_cents, currency, attempts, max_attempts\nFROM claimed\nORDER BY id;",
+        "options": {}
+      },
+      "id": "r06-claim",
+      "name": "Reserver Lot DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        680,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "r07-if-claimed-c1",
+              "leftValue": "={{ $json.dlq_id !== undefined }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "r07-if-claimed",
+      "name": "Ligne Reservee ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "r08-loop",
+      "name": "Boucle Ligne par Ligne",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1120,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mock-erp:4101/erp/orders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ orderId: $json.external_order_id, amountCents: Number($json.amount_cents), currency: $json.currency }) }}",
+        "options": {
+          "timeout": 5000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "r09-replay",
+      "name": "Rejouer vers API Cible",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        80
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const response = $input.first().json;\n// Output 1 of the loop: the row of the current iteration.\nconst row = $('Boucle Ligne par Ligne').first(1).json;\n\nconst status = Number.isInteger(response.statusCode) ? response.statusCode : 0;\nconst delivered = status === 200 || status === 201;\nconst transient = status === 0 || status === 429 || status >= 500;\n\nconst cause = response.error ?? {};\nconst detail = typeof cause === 'string' ? cause : String(cause.code ?? cause.message ?? 'UNKNOWN');\n\nreturn [\n  {\n    json: {\n      dlqId: row.dlq_id,\n      leaseToken: row.lease_token,\n      delivered,\n      retryable: transient,\n      status,\n      error: delivered ? null : (status > 0 ? 'HTTP_' + status : 'NETWORK_' + detail).slice(0, 300),\n      erpRecordId: response.body?.record?.erpRecordId ?? null,\n    },\n  },\n];"
+      },
+      "id": "r10-classify",
+      "name": "Classer Issue Rejeu",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "database",
+        "operation": "executeQuery",
+        "query": "WITH finalized AS (\n  UPDATE webhook_dlq\n  SET status = CASE\n        WHEN $3::boolean THEN 'replayed'\n        WHEN attempts >= max_attempts THEN 'discarded'\n        ELSE 'pending'\n      END,\n      retryable = CASE WHEN $3::boolean THEN retryable ELSE $4::boolean END,\n      lease_token = NULL,\n      lease_expires_at = NULL,\n      last_http_status = $5::int,\n      last_error = $6::text,\n      replayed_at = CASE WHEN $3::boolean THEN NOW() END,\n      discarded_at = CASE WHEN NOT $3::boolean AND attempts >= max_attempts THEN NOW() END,\n      updated_at = NOW()\n  WHERE id = $1::bigint AND lease_token = $2::uuid AND status = 'processing'\n  RETURNING id, delivery_id, status, attempts\n), delivery AS (\n  UPDATE webhook_deliveries AS d\n  SET status = CASE f.status WHEN 'replayed' THEN 'delivered' WHEN 'discarded' THEN 'discarded' ELSE 'pending_dlq' END,\n      last_http_status = $5::int,\n      last_error = $6::text,\n      erp_record_id = COALESCE($7::text, d.erp_record_id),\n      delivered_at = CASE f.status WHEN 'replayed' THEN NOW() ELSE d.delivered_at END,\n      updated_at = NOW()\n  FROM finalized AS f\n  WHERE d.id = f.delivery_id\n  RETURNING d.id, d.status\n)\nSELECT f.id AS dlq_id, f.status AS dlq_status, f.attempts, d.status AS delivery_status\nFROM finalized AS f\nJOIN delivery AS d ON d.id = f.delivery_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.dlqId, $json.leaseToken, $json.delivered, $json.retryable, $json.status, $json.error, $json.erpRecordId] }}"
+        }
+      },
+      "id": "r11-finalize",
+      "name": "Finaliser Ligne",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1780,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "proofPostgresDb1",
+          "name": "Proof PostgreSQL"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const isRow = (item) => item.json.dlq_id !== undefined;\nconst claimed = $('Reserver Lot DLQ').all().filter(isRow).length;\nconst rows = $input.all().filter((item) => isRow(item) && item.json.dlq_status !== undefined);\nconst count = (status) => rows.filter((item) => item.json.dlq_status === status).length;\n\nreturn [\n  {\n    json: {\n      orphansRecovered: $('Recuperer Livraisons Orphelines').first().json.recovered_count,\n      exhaustedDiscarded: $('Ecarter Lignes Epuisees').first().json.discarded_count,\n      claimed,\n      replayed: count('replayed'),\n      pending: count('pending'),\n      discarded: count('discarded'),\n      // Rows whose finalization failed or whose lease was lost: the next replay recovers them.\n      unfinalized: claimed - rows.length,\n    },\n  },\n];"
+      },
+      "id": "r12-summary",
+      "name": "Resumer Rejeu",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "r13-resp",
+      "name": "Repondre Bilan Rejeu",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1560,
+        400
+      ]
+    }
+  ],
+  "connections": {
+    "Declenchement Manuel": {
+      "main": [
+        [
+          {
+            "node": "Recuperer Livraisons Orphelines",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Rejeu Autorise": {
+      "main": [
+        [
+          {
+            "node": "Recuperer Livraisons Orphelines",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Planification (a activer en production)": {
+      "main": [
+        [
+          {
+            "node": "Recuperer Livraisons Orphelines",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recuperer Livraisons Orphelines": {
+      "main": [
+        [
+          {
+            "node": "Ecarter Lignes Epuisees",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ecarter Lignes Epuisees": {
+      "main": [
+        [
+          {
+            "node": "Reserver Lot DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reserver Lot DLQ": {
+      "main": [
+        [
+          {
+            "node": "Ligne Reservee ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ligne Reservee ?": {
+      "main": [
+        [
+          {
+            "node": "Boucle Ligne par Ligne",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resumer Rejeu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Boucle Ligne par Ligne": {
+      "main": [
+        [
+          {
+            "node": "Resumer Rejeu",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejouer vers API Cible",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rejouer vers API Cible": {
+      "main": [
+        [
+          {
+            "node": "Classer Issue Rejeu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classer Issue Rejeu": {
+      "main": [
+        [
+          {
+            "node": "Finaliser Ligne",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finaliser Ligne": {
+      "main": [
+        [
+          {
+            "node": "Boucle Ligne par Ligne",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resumer Rejeu": {
+      "main": [
+        [
+          {
+            "node": "Repondre Bilan Rejeu",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "executionTimeout": 110,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}

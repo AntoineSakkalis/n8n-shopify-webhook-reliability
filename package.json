@@ -1,0 +1,18 @@
+{
+  "name": "n8n-shopify-webhook-reliability",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Runnable proof: Shopify webhook -> n8n 2.x + PostgreSQL (HMAC, idempotency, DLQ, controlled replay) -> idempotent HTTP API, plus a Node reference prototype.",
+  "scripts": {
+    "start:erp": "node server/mock-erp.mjs",
+    "start:gateway": "node server/webhook-gateway.mjs",
+    "test": "node --test tests/e2e-reliability.test.mjs tests/node-servers.test.mjs tests/workflows-static.test.mjs tests/stack-config.test.mjs",
+    "test:docker": "node --test tests/e2e-n8n-docker.test.mjs",
+    "validate:workflows": "node scripts/validate-workflows.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
