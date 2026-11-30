@@ -1,0 +1,82 @@
+name: Reliability E2E Proof
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-prototype-tests:
+    name: node-prototype-tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+      - run: npm run validate:workflows
+
+  n8n-docker-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Validate the compose file
+        run: docker compose config --quiet
+
+      - name: Pull the images
+        run: docker compose pull --quiet
+
+      # Returns once PostgreSQL is healthy and the bootstrap has exited with code 0.
+      - name: Start PostgreSQL, mock ERP, bootstrap and n8n
+        run: docker compose up -d
+
+      - name: Wait for n8n readiness
+        run: |
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent --output /dev/null http://localhost:5678/healthz/readiness; then
+              echo "n8n is ready (attempt ${attempt})"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::n8n did not become ready"
+          exit 1
+
+      - name: End-to-end tests against the real n8n
+        run: npm run test:docker
+
+      - name: A second bootstrap must be a no-op
+        run: |
+          docker compose run --rm --no-deps n8n-bootstrap | tee bootstrap.log
+          grep -q "already provisioned" bootstrap.log
+
+      - name: Dump the state and the logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose exec -T postgres psql -U n8n_proof -d n8n_proof -c "SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT 50" || true
+          docker compose exec -T postgres psql -U n8n_proof -d n8n_proof -c "SELECT * FROM webhook_dlq ORDER BY id DESC LIMIT 50" || true
+          docker compose exec -T postgres psql -U n8n_proof -d n8n -c "SELECT id, \"workflowId\", status, mode, \"startedAt\" FROM execution_entity ORDER BY id DESC LIMIT 50" || true
+          docker compose logs --no-color --timestamps --tail 500
+
+      - name: Stop and delete everything
+        if: always()
+        run: docker compose down -v --remove-orphans

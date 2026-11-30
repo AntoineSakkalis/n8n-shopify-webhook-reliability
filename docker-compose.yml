@@ -1,0 +1,121 @@
+# Local and CI stack. Every secret below is synthetic, and every port is published on loopback only.
+name: n8n-shopify-webhook-reliability
+
+x-n8n-image: &n8n-image n8nio/n8n:2.49.9
+
+# Shared by the bootstrap and the server: same database, same encryption key.
+x-n8n-environment: &n8n-environment
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_PORT: "5432"
+  DB_POSTGRESDB_DATABASE: n8n
+  DB_POSTGRESDB_USER: n8n_proof
+  DB_POSTGRESDB_PASSWORD: n8n_proof_local_only
+  N8N_ENCRYPTION_KEY: synthetic_encryption_key_local_only
+  N8N_HOST: localhost
+  N8N_PORT: "5678"
+  N8N_PROTOCOL: http
+  WEBHOOK_URL: http://localhost:5678/
+  # n8n 2.x default, stated on purpose: the workflows must work without $env.
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+  # MiB: Shopify order payloads are far below this.
+  N8N_PAYLOAD_SIZE_MAX: "1"
+  N8N_COMMUNITY_PACKAGES_ENABLED: "false"
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+  N8N_TEMPLATES_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: n8n_proof
+      POSTGRES_PASSWORD: n8n_proof_local_only
+      POSTGRES_DB: n8n_proof
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      # Over TCP: the temporary server that runs the init scripts listens on the socket only.
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -h 127.0.0.1 -U n8n_proof -d n8n &&
+          psql -h 127.0.0.1 -U n8n_proof -d n8n_proof -tAc 'SELECT 1 FROM webhook_dlq LIMIT 1'
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  mock-erp:
+    image: node:24.22.3-alpine
+    init: true
+    working_dir: /app
+    command: ["node", "server/mock-erp.mjs"]
+    environment:
+      HOST: 0.0.0.0
+      MOCK_ERP_PORT: "4101"
+      MOCK_ERP_CONTROL_PORT: "4102"
+      MOCK_ERP_CONTROL_TOKEN: ${MOCK_ERP_CONTROL_TOKEN:-synthetic_control_token_local_only}
+      MOCK_ERP_DATA: /data/erp-db.json
+    volumes:
+      - ./server:/app/server:ro
+      - erp_data:/data
+    ports:
+      - "127.0.0.1:4101:4101"
+      - "127.0.0.1:4102:4102"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4101/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # One-shot: provisions the credentials, imports the two workflows and publishes them, then exits.
+  # It runs before n8n, which registers the production webhooks when it starts.
+  n8n-bootstrap:
+    image: *n8n-image
+    entrypoint: ["node", "/bootstrap/n8n-bootstrap.mjs"]
+    environment:
+      <<: *n8n-environment
+      PROOF_WORKFLOWS_DIR: /workflows
+      PROOF_DB_HOST: postgres
+      PROOF_DB_PORT: "5432"
+      PROOF_DB_NAME: n8n_proof
+      PROOF_DB_USER: n8n_proof
+      PROOF_DB_PASSWORD: n8n_proof_local_only
+      PROOF_SHOPIFY_HMAC_SECRET: ${SHOPIFY_WEBHOOK_SECRET:-synthetic_hmac_secret_local_only}
+      PROOF_REPLAY_TOKEN: ${DLQ_REPLAY_TOKEN:-synthetic_replay_token_local_only}
+    volumes:
+      - ./scripts/n8n-bootstrap.mjs:/bootstrap/n8n-bootstrap.mjs:ro
+      - ./workflows:/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  n8n:
+    image: *n8n-image
+    environment: *n8n-environment
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "127.0.0.1:5678:5678"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mock-erp:
+        condition: service_healthy
+      n8n-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz/readiness').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  postgres_data:
+  erp_data:
+  n8n_data:
